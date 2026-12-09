@@ -1,0 +1,1017 @@
+# pip install xgboost lightgbm
+#
+# SELF-MODE UNSW-NB15 (single-file, no LODO)
+# Train + Test trên cùng file NF-UNSW-NB15-v3.csv
+# Split 4 tập: FIT 60% / VAL 20% / DEV 10% / FINAL 10%
+# Kỳ vọng: adv_AUC ~0.55-0.70, PRIMARY='Cây', F1 base ~0.93-0.96, F1 +T5 ~0.95
+# ĐÃ FIX: bug svc/proto (Mức 1 hoạt động)
+
+import os, re, warnings
+from itertools import combinations
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+from scipy.special import logsumexp
+from scipy.stats import rankdata
+from tensorflow.keras.models import Model
+from tensorflow.keras.layers import Input, Dense, GaussianNoise
+from tensorflow.keras.callbacks import EarlyStopping
+from sklearn.preprocessing import StandardScaler, QuantileTransformer
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier, StackingClassifier, IsolationForest
+from sklearn.model_selection import GroupKFold, train_test_split
+from sklearn.metrics import (classification_report, accuracy_score, recall_score, precision_score,
+                             f1_score, roc_auc_score, average_precision_score)
+from xgboost import XGBClassifier
+from lightgbm import LGBMClassifier
+
+warnings.filterwarnings('ignore')
+SEED = 42
+np.random.seed(SEED)
+tf.random.set_seed(SEED)
+
+# ==========================================
+# CONFIG
+# ==========================================
+UNSW_PATH = '/kaggle/input/datasets/athena21/netflow-v3-datasets/NF-UNSW-NB15-v3.csv'
+
+if not os.path.isfile(UNSW_PATH):
+    for base in ['/kaggle/input/datasets/athena21/netflow-v3-datasets',
+                 '/kaggle/input/netflow-v3-datasets', '/kaggle/input', '/content']:
+        if os.path.isdir(base):
+            for f in os.listdir(base):
+                if 'unswnb15' in f.lower().replace('-','').replace('_','') and f.endswith('.csv'):
+                    UNSW_PATH = os.path.join(base, f); break
+        if os.path.isfile(UNSW_PATH): break
+if not os.path.isfile(UNSW_PATH):
+    raise FileNotFoundError(f"Không tìm thấy NF-UNSW-NB15-v3.csv")
+
+print(f"[Resolve] {UNSW_PATH} ({os.path.getsize(UNSW_PATH)/1e6:.1f} MB)")
+
+CHUNKSIZE = 1_000_000
+ATT_CAP, BEN_CAP = 8000, 60000   # ★ UNSW caps
+N_CHUNKS = 40
+
+TOP_SERVICES = 25
+DROP = {'IPV4_SRC_ADDR', 'IPV4_DST_ADDR', 'L4_SRC_PORT', 'L4_DST_PORT', 'FLOW_START_MILLISECONDS',
+        'FLOW_END_MILLISECONDS', 'DNS_QUERY_ID', 'Label', 'Attack', '_row', '_src', '_fam_src'}
+CAT_NF = ['PROTOCOL', 'L7_PROTO']
+FLAG_MASK = ['TCP_FLAGS', 'CLIENT_TCP_FLAGS', 'SERVER_TCP_FLAGS']
+TCP_BITS = {'fin': 1, 'syn': 2, 'rst': 4, 'psh': 8, 'ack': 16, 'urg': 32}
+CAT_ORDER = ['normal', 'DoS', 'BruteForce', 'Web', 'Bot_Infil', 'Other']
+
+SEEDS = [42]
+USE_ADVERSARIAL = True
+REFIT_ON_ALL_FAMILIES = True
+
+ADV_TARGET = 0.70
+ADV_VAL_TOL = 0.01
+MAX_GROUP_DROP = 10
+MIN_FEATURES = 15
+FORCE_DROP_GROUPS = ['ttl', 'tcp_win', 'l7']
+PROTECTED_GROUPS = []
+ADV_SHIFT_THRESHOLD = 0.85
+
+AE_BOTTLENECKS = [8, 16, 24]
+AE_ENSEMBLE = 3
+AE_EPOCHS = 40
+N_TREES = 300
+STACK_CV_FOLDS = 5
+MAX_CLASS_W = 10.0
+ALPHAS = [0.02, 0.05, 0.10]
+FINAL_ALPHA = 0.05
+SERVICE_BALANCE_WEIGHT = True
+SERVICE_W_POWER, SERVICE_W_MAX, SERVICE_MIN_N = 0.5, 10.0, 20
+
+AE_USE_QUANTILE = False
+ISO_USE_QUANTILE = True
+USE_ISOFOREST = True
+ISO_N_ESTIMATORS = 200
+ISO_CONTAMINATION = 0.05
+
+TIER1_ALPHA_GRID = [0.05, 0.03, 0.02, 0.01, 0.005]
+TIER1_FPR_TARGET = 0.01
+THIN_TO_REVIEW = True
+THIN_MIN_NORMAL = 300
+THIN_ATT_RATE = 0.85
+USE_TIER3 = True
+TIER3_ALPHA = 0.01
+USE_TIER_ROUTING = True
+
+USE_FEEDBACK = True
+FEEDBACK_POOL_FRAC = 0.5
+FEEDBACK_STRATEGY_FINAL = 'random_all'
+FEEDBACK_K_FINAL = 500                          # ★ 500 (DEV nhỏ ~10,600)
+FEEDBACK_K_CURVE = [50, 200, 500, 1000]
+FEEDBACK_STRATEGIES = ['random_all']
+FEEDBACK_REPEATS = 3
+FEEDBACK_WEIGHT = 20.0
+FEEDBACK_FAST_TREES = 200
+T5_FUSION_AE_WEIGHT = 0.15
+USE_POOL_THRESHOLD = True
+POOL_BENIGN_ALPHA = 0.06
+
+
+# ==========================================
+# 0. HELPERS
+# ==========================================
+def _key(a): return re.sub(r'[^a-z0-9]', '', str(a).lower())
+
+def is_att(att):
+    return (~pd.Series(np.asarray(att).astype(str)).str.strip().str.lower().isin(['benign', 'normal'])).astype(int).values
+
+def to_cat(label):
+    k = _key(label)
+    if k in ('benign', 'normal'): return 'normal'
+    if 'dos' in k: return 'DoS'
+    if 'brute' in k: return 'Web' if ('web' in k or 'xss' in k) else 'BruteForce'
+    if 'password' in k: return 'BruteForce'
+    if 'sql' in k or 'xss' in k or 'web' in k or 'injection' in k: return 'Web'
+    if 'bot' in k or 'infil' in k: return 'Bot_Infil'
+    return 'Other'
+
+def chunk_ids(att, t, nch=N_CHUNKS):
+    att, t = np.asarray(att).astype(str), np.asarray(t, dtype=float)
+    ch = np.zeros(len(att), dtype=int)
+    for a in np.unique(att):
+        m = np.where(att == a)[0]
+        o = m[np.argsort(t[m], kind='stable')]
+        ch[o] = np.arange(len(o)) * nch // len(o)
+    return ch
+
+def chunk_split(att, chunk, fracs, seed, nch=N_CHUNKS):
+    att = np.asarray(att).astype(str)
+    r = np.random.RandomState(seed)
+    out = np.zeros(len(att), dtype=int)
+    bounds = np.round(np.cumsum(fracs) * nch).astype(int); bounds[-1] = nch
+    for a in np.unique(att):
+        perm, lab, start = r.permutation(nch), np.zeros(nch, dtype=int), 0
+        for k, b in enumerate(bounds):
+            lab[perm[start:b]] = k; start = b
+        m = att == a
+        out[m] = lab[chunk[m]]
+    return out
+
+def metrics_line(y, p):
+    p = np.asarray(p).astype(int)
+    return (f"Acc={accuracy_score(y, p):.2%} Prec={precision_score(y, p, zero_division=0):.2%} "
+            f"Rec={recall_score(y, p, zero_division=0):.2%} F1={f1_score(y, p):.4f} "
+            f"FPR={p[y == 0].mean():5.1%}")
+
+def rank_txt(y, score):
+    if len(np.unique(y)) < 2: return ''
+    return f" AUC={roc_auc_score(y, score):.4f} PR={average_precision_score(y, score):.4f}"
+
+
+# ==========================================
+# 1. LOAD + SPLIT 4 TẬP
+# ==========================================
+def load_sampled(path, att_cap, ben_cap, seed, name):
+    r = np.random.RandomState(seed)
+    cnt = pd.read_csv(path, usecols=['Attack'])['Attack'].astype(str).value_counts()
+    n_att, n_all = int(cnt[[a for a in cnt.index if is_att([a])[0]]].sum()), int(cnt.sum())
+    print(f"[{name}] {n_all:,} dòng | attack rate thực = {n_att / n_all:.2%}")
+    cap_of = lambda a: att_cap if is_att([a])[0] else ben_cap
+    prob = {a: min(1.0, 1.15 * cap_of(a) / n) for a, n in cnt.items()}
+    parts, row0 = [], 0
+    for ch in pd.read_csv(path, chunksize=CHUNKSIZE, low_memory=False):
+        ch['_row'] = np.arange(row0, row0 + len(ch)); row0 += len(ch)
+        p = ch['Attack'].astype(str).map(prob).values
+        parts.append(ch[r.rand(len(ch)) < p])
+    df = pd.concat(parts, ignore_index=True)
+    df = df.replace([np.inf, -np.inf], np.nan).fillna(0)
+    df = df.drop_duplicates(subset=[c for c in df.columns if c != '_row'])
+    keep = []
+    for a, g in df.groupby(df['Attack'].astype(str)):
+        keep.append(g.sample(n=min(len(g), cap_of(a)), random_state=seed).index.values)
+    df = df.loc[np.concatenate(keep)].sort_values('_row').reset_index(drop=True)
+    print(f"[{name}] sau lấy mẫu: {len(df):,} dòng, attack rate = {is_att(df['Attack']).mean():.2%}")
+    return df
+
+
+def time_of(df):
+    return df['FLOW_START_MILLISECONDS'].values if 'FLOW_START_MILLISECONDS' in df.columns else df['_row'].values
+
+
+raw = load_sampled(UNSW_PATH, ATT_CAP, BEN_CAP, SEED, 'UNSW-NB15')
+raw['_fam_src'] = 'UNSW:' + raw['Attack'].astype(str)
+
+print(f"\n==================== SELF-MODE: UNSW-NB15 → UNSW-NB15 ====================")
+
+fam_all = raw['_fam_src'].values
+ch_all = chunk_ids(fam_all, time_of(raw))
+sp_all = chunk_split(fam_all, ch_all, [0.60, 0.20, 0.10, 0.10], SEED)
+
+fit_df = raw[sp_all == 0].reset_index(drop=True)
+val_df = raw[sp_all == 1].reset_index(drop=True)
+dev_df = raw[sp_all == 2].reset_index(drop=True)
+fin_df = raw[sp_all == 3].reset_index(drop=True)
+
+print(f"FIT   = {len(fit_df):>6,} (60%)")
+print(f"VAL   = {len(val_df):>6,} (20%)")
+print(f"DEV   = {len(dev_df):>6,} (10%)")
+print(f"FINAL = {len(fin_df):>6,} (10%)")
+
+print("\nPhân bố family:")
+print(pd.DataFrame({
+    'FIT': fit_df['Attack'].value_counts(),
+    'VAL': val_df['Attack'].value_counts(),
+    'DEV': dev_df['Attack'].value_counts(),
+    'FINAL': fin_df['Attack'].value_counts(),
+}).fillna(0).astype(int).to_string())
+
+ids = pd.concat([fit_df, val_df], ignore_index=True)
+idx_fit = np.arange(len(fit_df))
+idx_val = len(fit_df) + np.arange(len(val_df))
+
+te = pd.concat([dev_df, fin_df], ignore_index=True)
+n_dev = len(dev_df)
+idx_cd = np.arange(n_dev)
+idx_fin = n_dev + np.arange(len(fin_df))
+EV = {'UNSW_DEV': idx_cd}
+
+att_i = ids['_fam_src'].astype(str).values
+cat_i = np.array([to_cat(a) for a in ids['Attack'].astype(str).values])
+y_i = is_att(ids['Attack'].values)
+y_test = is_att(te['Attack'].values)
+cat_test_names = np.array([to_cat(a) for a in te['Attack'].astype(str).values])
+fam_test = te['_fam_src'].astype(str).values
+t_test = time_of(te)
+train_fams = set(att_i)
+
+print(f"\nFit={len(idx_fit)} | Val={len(idx_val)} | DEV={len(idx_cd)} | FINAL={len(idx_fin)}")
+
+
+# ==========================================
+# 2. FEATURES
+# ==========================================
+common = [c for c in ids.columns if c in te.columns]
+NUM_COLS = [c for c in common if c not in DROP and c not in CAT_NF and c not in FLAG_MASK
+            and pd.api.types.is_numeric_dtype(ids[c]) and pd.api.types.is_numeric_dtype(te[c])]
+MASK_USED = [c for c in FLAG_MASK if c in common]
+print(f"\nCột số chung: {len(NUM_COLS)}")
+
+
+def svc_str(df):
+    return np.floor(df['L7_PROTO'].astype(float)).astype(int).astype(str).values
+
+
+def proto_str(df):
+    return df['PROTOCOL'].astype(float).astype(int).astype(str).values
+
+
+def base_numeric(df):
+    X = df[NUM_COLS].astype(np.float64).copy()
+    need = ('IN_BYTES', 'OUT_BYTES', 'IN_PKTS', 'OUT_PKTS')
+    if all(c in df.columns for c in need):
+        ib, ob, ip_, op = [df[c].astype(float) for c in need]
+        X['bytes_ratio'] = ib / (ob + 1.0)
+        X['pkts_ratio'] = ip_ / (op + 1.0)
+        X['avg_in_pkt'] = ib / (ip_ + 1.0)
+        X['avg_out_pkt'] = ob / (op + 1.0)
+    for c in MASK_USED:
+        v = df[c].astype(float).astype(int).values
+        for nm, bit in TCP_BITS.items():
+            X[f'{c}_{nm}'] = ((v & bit) > 0).astype(float)
+    return X
+
+
+fit_df_ref = ids.iloc[idx_fit]
+_Xb = base_numeric(fit_df_ref)
+HEAVY = [c for c in _Xb.columns if _Xb[c].min() >= 0 and _Xb[c].max() > 1e3]
+PROTOS = sorted(set(proto_str(fit_df_ref)))
+TOP_SVC = list(pd.Series(svc_str(fit_df_ref)).value_counts().index[:TOP_SERVICES])
+
+
+def encode_cats(df):
+    sv, pr, out = svc_str(df), proto_str(df), {}
+    for p in PROTOS: out[f'proto_{p}'] = (pr == p).astype(np.float32)
+    out['proto_other_enc'] = (~np.isin(pr, PROTOS)).astype(np.float32)
+    for s in TOP_SVC: out[f'svc_{s}'] = (sv == s).astype(np.float32)
+    out['svc_other_enc'] = (~np.isin(sv, TOP_SVC)).astype(np.float32)
+    return pd.DataFrame(out, index=df.index)
+
+
+def build_matrix(df):
+    X = base_numeric(df)
+    X[HEAVY] = np.log1p(X[HEAVY].clip(lower=0))
+    X = X.replace([np.inf, -np.inf], 0).fillna(0)
+    return pd.concat([X, encode_cats(df)], axis=1)
+
+
+X_ids_full, X_test_full = build_matrix(ids), build_matrix(te)
+feat_names = list(X_ids_full.columns)
+scaler = StandardScaler().fit(X_ids_full.iloc[idx_fit].astype(float))
+
+
+def scale(df):
+    return np.clip(scaler.transform(df.astype(float)), -10, 10).astype(np.float32)
+
+
+X_fit_s, X_val_s = scale(X_ids_full.iloc[idx_fit]), scale(X_ids_full.iloc[idx_val])
+X_test_s = scale(X_test_full)
+
+y_fit, y_val = y_i[idx_fit], y_i[idx_val]
+fam_fit, fam_val = att_i[idx_fit], att_i[idx_val]
+
+cat_id = {c: i for i, c in enumerate(CAT_ORDER)}
+c_fit = np.array([cat_id[c] for c in cat_i[idx_fit]])
+c_val = np.array([cat_id[c] for c in cat_i[idx_val]])
+svc_fit, svc_val, svc_test = svc_str(fit_df_ref), svc_str(ids.iloc[idx_val]), svc_str(te)
+proto_fit, proto_val, proto_test = proto_str(fit_df_ref), proto_str(ids.iloc[idx_val]), proto_str(te)
+
+src_svc_fit = np.char.add("UNSW|", svc_fit)
+src_svc_val = np.char.add("UNSW|", svc_val)
+
+s_v = chunk_split(fam_val, chunk_ids(fam_val, time_of(ids.iloc[idx_val])), [0.5, 0.5], SEED)
+idx_a, idx_b = np.where(s_v == 0)[0], np.where(s_v == 1)[0]
+isb = np.zeros(len(y_val), bool); isb[idx_b] = True
+NB = isb & (y_val == 0)
+yb = y_val[idx_b]
+
+
+# ==========================================
+# 2B. ADVERSARIAL
+# ==========================================
+GROUP_RULES = [
+    ('ttl', r'TTL'), ('tcp_win', r'TCP_WIN'), ('retrans', r'RETRANSMITTED'), ('iat', r'IAT'),
+    ('icmp_dns_ftp', r'^(ICMP|DNS|FTP)'), ('tcp_flags', r'TCP_FLAGS'),
+    ('throughput', r'(THROUGHPUT|SECOND_BYTES)'), ('duration', r'DURATION'),
+    ('pkt_size', r'(PKT_LEN|LONGEST_FLOW_PKT|SHORTEST_FLOW_PKT|NUM_PKTS_|^avg_in_pkt|^avg_out_pkt)'),
+    ('l7', r'^svc_'), ('proto', r'^proto_'), ('volume', r'^(IN_|OUT_|bytes_ratio|pkts_ratio)'),
+]
+
+
+def group_of(name):
+    for g, pat in GROUP_RULES:
+        if re.search(pat, name): return g
+    return 'other'
+
+
+def _xgb():
+    return XGBClassifier(n_estimators=150, max_depth=5, learning_rate=0.1,
+                         tree_method='hist', n_jobs=-1, random_state=SEED)
+
+
+def adv_auc(A, B, n=20000, seed=SEED):
+    r = np.random.RandomState(seed)
+    n = min(len(A), len(B), n)
+    Xa = np.vstack([A[r.choice(len(A), n, replace=False)], B[r.choice(len(B), n, replace=False)]])
+    ya = np.r_[np.zeros(n), np.ones(n)]
+    a_tr, a_te, b_tr, b_te = train_test_split(Xa, ya, test_size=0.3, stratify=ya, random_state=seed)
+    m = _xgb().fit(a_tr, b_tr)
+    return roc_auc_score(b_te, m.predict_proba(a_te)[:, 1]), m.feature_importances_
+
+
+def adversarial_group_filter(Xf, Xv, Xt, names, yf, yv):
+    groups = np.array([group_of(n) for n in names])
+    def val_auc(cols):
+        return roc_auc_score(yv, _xgb().fit(Xf[:, cols], yf).predict_proba(Xv[:, cols])[:, 1])
+
+    full = np.arange(len(names))
+    base_val = val_auc(full)
+    cur = np.array([i for i in full if groups[i] not in FORCE_DROP_GROUPS])
+    auc, imp = adv_auc(Xf[:, cur], Xt[:, cur])
+    hist = [{'bước': 'bắt buộc bỏ', 'n_feat': len(cur), 'adv_AUC': auc, 'val_AUC': val_auc(cur), 'cols': cur}]
+    for _ in range(MAX_GROUP_DROP):
+        if auc < ADV_TARGET or len(cur) <= MIN_FEATURES: break
+        gs = pd.Series(imp).groupby(groups[cur]).sum().sort_values(ascending=False)
+        cand = [g for g in gs.index if g not in PROTECTED_GROUPS]
+        if not cand: break
+        g = cand[0]; cur = cur[groups[cur] != g]
+        auc, imp = adv_auc(Xf[:, cur], Xt[:, cur])
+        hist.append({'bước': f'+ bỏ {g}', 'n_feat': len(cur), 'adv_AUC': auc,
+                     'val_AUC': val_auc(cur), 'cols': cur})
+    tab = pd.DataFrame([{k: (round(v, 4) if isinstance(v, float) else v) for k, v in h.items() if k != 'cols'}
+                        for h in hist])
+    print(f"   AUC VAL(full) = {base_val:.4f}")
+    print(tab.to_string(index=False))
+    ok = [h for h in hist if h['val_AUC'] >= base_val - ADV_VAL_TOL] or hist[:1]
+    best = min(ok, key=lambda h: h['adv_AUC'])
+    print(f"   ✅ Chọn: {best['n_feat']} feat, adv_AUC={best['adv_AUC']:.3f}")
+    return [int(i) for i in best['cols']], float(best['adv_AUC'])
+
+
+if USE_ADVERSARIAL:
+    print(f"\n[Adversarial] FIT vs DEV (cùng UNSW)...")
+    keep, adv_auc_fit_dev = adversarial_group_filter(X_fit_s, X_val_s, X_test_s[idx_cd], feat_names, y_fit, y_val)
+    X_fit_s, X_val_s, X_test_s = X_fit_s[:, keep], X_val_s[:, keep], X_test_s[:, keep]
+D = X_fit_s.shape[1]
+print(f"\nSố đặc trưng: {D} | adv_AUC(FIT vs DEV) = {adv_auc_fit_dev:.4f}")
+
+print("\n" + "=" * 80)
+if adv_auc_fit_dev > ADV_SHIFT_THRESHOLD:
+    PRIMARY = 'AE'; FINAL_SYSTEM = 'tree'
+    print(f"⚠ SHIFT -> PRIMARY='AE', FINAL_SYSTEM='tree'")
+else:
+    PRIMARY = 'Cây'; FINAL_SYSTEM = 'confirm'
+    print(f"✅ IN-DOMAIN -> PRIMARY='Cây', FINAL_SYSTEM='confirm'")
+print("=" * 80)
+
+sc_val, sc_test = {}, {}
+
+
+# ==========================================
+# 3. AE-ENSEMBLE
+# ==========================================
+print("\n[AE-ensemble]")
+need_qt = (AE_USE_QUANTILE or (USE_ISOFOREST and ISO_USE_QUANTILE))
+if need_qt:
+    qt = QuantileTransformer(output_distribution='normal', n_quantiles=min(1000, len(X_fit_s)),
+                             random_state=SEED).fit(X_fit_s)
+    X_fit_q, X_val_q, X_test_q = [qt.transform(X).astype(np.float32) for X in (X_fit_s, X_val_s, X_test_s)]
+else:
+    X_fit_q, X_val_q, X_test_q = X_fit_s, X_val_s, X_test_s
+
+X_fit_ae, X_val_ae, X_test_ae = (X_fit_q, X_val_q, X_test_q) if AE_USE_QUANTILE else (X_fit_s, X_val_s, X_test_s)
+
+norm_mask = (y_fit == 0)
+X_norm_ae = X_fit_ae[norm_mask]
+w_norm = np.ones(len(X_norm_ae), dtype=np.float32)
+r_ae = np.random.RandomState(SEED)
+perm_ae = r_ae.permutation(len(X_norm_ae))
+X_norm_ae, w_norm = X_norm_ae[perm_ae], w_norm[perm_ae]
+cut = int(len(X_norm_ae) * 0.9)
+
+
+def build_ae(bottleneck, seed):
+    tf.random.set_seed(seed)
+    a_in = Input(shape=(D,))
+    h = GaussianNoise(0.05)(a_in)
+    for u in (128, 64, 32): h = Dense(u, activation='relu')(h)
+    h = Dense(bottleneck, activation='relu')(h)
+    for u in (32, 64, 128): h = Dense(u, activation='relu')(h)
+    ae_m = Model(a_in, Dense(D, activation='linear')(h))
+    ae_m.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss='mae')
+    ae_m.fit(X_norm_ae[:cut], X_norm_ae[:cut], sample_weight=w_norm[:cut],
+             validation_data=(X_norm_ae[cut:], X_norm_ae[cut:], w_norm[cut:]),
+             epochs=AE_EPOCHS, batch_size=512, verbose=0,
+             callbacks=[EarlyStopping(patience=6, restore_best_weights=True)])
+    return ae_m
+
+
+def err_of(ae_m, X):
+    return np.mean(np.abs(X - ae_m.predict(X, batch_size=4096, verbose=0)), axis=1)
+
+
+trial = {}
+for b in AE_BOTTLENECKS:
+    m = build_ae(b, SEED)
+    trial[b] = (roc_auc_score(y_val, err_of(m, X_val_ae)), m)
+    print(f"   bottleneck={b:<3} AUC val={trial[b][0]:.4f}")
+best_b = max(trial, key=lambda k: trial[k][0])
+print(f"   ✅ bottleneck={best_b}")
+ae_models = [trial[best_b][1]] + [build_ae(best_b, SEED + s) for s in range(1, AE_ENSEMBLE)]
+
+
+def ae_score(X_ae):
+    return np.mean([err_of(m, X_ae) for m in ae_models], axis=0)
+
+
+ae_val_raw = ae_score(X_val_ae)
+ae_test_raw = ae_score(X_test_ae)
+ae_norm_ref = ae_score(X_norm_ae)
+
+if USE_ISOFOREST:
+    X_fit_iso = X_fit_q if ISO_USE_QUANTILE else X_fit_s
+    X_val_iso = X_val_q if ISO_USE_QUANTILE else X_val_s
+    X_test_iso = X_test_q if ISO_USE_QUANTILE else X_test_s
+    X_norm_iso = X_fit_iso[norm_mask]
+    iso = IsolationForest(n_estimators=ISO_N_ESTIMATORS, contamination=ISO_CONTAMINATION,
+                          random_state=SEED, n_jobs=-1)
+    iso.fit(X_norm_iso)
+    iso_val_raw = -iso.score_samples(X_val_iso)
+    iso_test_raw = -iso.score_samples(X_test_iso)
+    iso_norm_ref = -iso.score_samples(X_norm_iso)
+    print(f"   IsoForest AUC val={roc_auc_score(y_val, iso_val_raw):.4f}")
+
+
+def _zs(x_ref):
+    mu, sd = float(np.mean(x_ref)), float(np.std(x_ref))
+    return mu, (sd if sd > 1e-8 else 1.0)
+
+mu_ae, sd_ae = _zs(ae_norm_ref)
+cval = [(ae_val_raw - mu_ae) / sd_ae]
+ctest = [(ae_test_raw - mu_ae) / sd_ae]
+comp_names = ['AE']
+
+if USE_ISOFOREST:
+    mu_iso, sd_iso = _zs(iso_norm_ref)
+    cval.append((iso_val_raw - mu_iso) / sd_iso)
+    ctest.append((iso_test_raw - mu_iso) / sd_iso)
+    comp_names.append('IsoForest')
+
+sc_val['AE'] = np.mean(cval, axis=0)
+sc_test['AE'] = np.mean(ctest, axis=0)
+print(f"   AE-ensemble={comp_names} | AUC val={roc_auc_score(y_val, sc_val['AE']):.4f}")
+
+
+# ==========================================
+# 4. CÂY + 5 LỚP
+# ==========================================
+def make_base_learners(seed):
+    return [
+        ('rf', RandomForestClassifier(n_estimators=N_TREES, min_samples_leaf=2, max_features='sqrt',
+                                      class_weight='balanced', n_jobs=-1, random_state=seed)),
+        ('xgb', XGBClassifier(n_estimators=N_TREES, max_depth=8, learning_rate=0.05, subsample=0.8,
+                              colsample_bytree=0.8, reg_lambda=1.0, tree_method='hist',
+                              eval_metric='logloss', n_jobs=-1, random_state=seed)),
+        ('lgbm', LGBMClassifier(n_estimators=N_TREES, num_leaves=63, learning_rate=0.05, subsample=0.8,
+                                subsample_freq=1, colsample_bytree=0.8, class_weight='balanced',
+                                n_jobs=-1, random_state=seed, verbose=-1)),
+    ]
+
+
+def service_balance_weights(src_svc, y):
+    w = np.ones(len(y), dtype=float)
+    src_svc = np.asarray(src_svc).astype(str)
+    for s in np.unique(src_svc):
+        m = (src_svc == s)
+        n0, n1 = int((y[m] == 0).sum()), int((y[m] == 1).sum())
+        if n0 < SERVICE_MIN_N or n1 < SERVICE_MIN_N: continue
+        tot = n0 + n1
+        w[m & (y == 0)] = (tot / (2.0 * n0)) ** SERVICE_W_POWER
+        w[m & (y == 1)] = (tot / (2.0 * n1)) ** SERVICE_W_POWER
+    w = np.clip(w, 1.0 / SERVICE_W_MAX, SERVICE_W_MAX)
+    return w / w.mean()
+
+
+def fit_tree_models(X, y, fam, cat, seed, svc=None, boost=None):
+    r = np.random.RandomState(seed)
+    src_prefix = np.array([f.split(':')[0] for f in fam.astype(str)])
+    groups = np.where(y == 1, fam.astype(str),
+                      np.char.add(np.char.add('normal_', src_prefix),
+                                  np.char.add('_', r.randint(0, 10, len(y)).astype(str)))).astype(str)
+    cv = list(GroupKFold(n_splits=STACK_CV_FOLDS).split(X, y, groups))
+    sw = service_balance_weights(svc, y) if (SERVICE_BALANCE_WEIGHT and svc is not None) else None
+    if boost is not None: sw = (sw if sw is not None else np.ones(len(y))) * boost
+    stack = StackingClassifier(estimators=make_base_learners(seed),
+                               final_estimator=LogisticRegression(max_iter=1000, class_weight='balanced'),
+                               stack_method='predict_proba', cv=cv, passthrough=False, n_jobs=1)
+    stack.fit(X, y, sample_weight=sw) if sw is not None else stack.fit(X, y)
+    multi = None
+    if 0 in np.unique(cat):
+        cnt = np.maximum(np.bincount(cat, minlength=len(CAT_ORDER)).astype(float), 1.0)
+        w_cls = np.minimum((len(cat) / (len(CAT_ORDER) * cnt)) ** 0.5, MAX_CLASS_W)
+        w_all = w_cls[cat] * (sw if sw is not None else 1.0)
+        multi = LGBMClassifier(objective='multiclass', n_estimators=N_TREES, num_leaves=31,
+                               learning_rate=0.05, min_child_samples=20, subsample=0.8,
+                               subsample_freq=1, colsample_bytree=0.8, reg_lambda=1.0,
+                               n_jobs=-1, random_state=seed, verbose=-1)
+        multi.fit(X, cat, sample_weight=w_all)
+    return stack, multi
+
+
+def scores_of(models, X):
+    pbs, mgs = [], []
+    for stack, multi in models:
+        pb = stack.predict_proba(X)[:, 1]
+        if multi is None:
+            mg = np.log(np.clip(pb, 1e-6, 1 - 1e-6) / np.clip(1 - pb, 1e-6, 1 - 1e-6))
+        else:
+            raw = multi.predict(X, raw_score=True)
+            i0 = list(multi.classes_).index(0)
+            mg = logsumexp(raw[:, [j for j in range(raw.shape[1]) if j != i0]], axis=1) - raw[:, i0]
+        pbs.append(pb); mgs.append(mg)
+    return np.mean(pbs, axis=0), np.mean(mgs, axis=0)
+
+
+def fit_all(X, y, fam, cat, svc_rec, boost=None):
+    return [fit_tree_models(X, y, fam, cat, s, svc_rec, boost) for s in SEEDS]
+
+
+def category_of(pack, X):
+    probs = []
+    for _, multi in pack:
+        if multi is None: return np.array(['unknown'] * len(X))
+        pr = multi.predict_proba(X)
+        full = np.zeros((len(X), len(CAT_ORDER)))
+        for j, c in enumerate(multi.classes_): full[:, int(c)] = pr[:, j]
+        probs.append(full)
+    p = np.mean(probs, axis=0); p[:, 0] = -1.0
+    return np.array(CAT_ORDER)[p.argmax(axis=1)]
+
+
+print("\n[Cây + 5 lớp] Phase A...")
+pack_A = fit_all(X_fit_s, y_fit, fam_fit, c_fit, src_svc_fit)
+sc_val['Cây'], sc_val['5 lớp'] = scores_of(pack_A, X_val_s)
+sc_test['Cây'], sc_test['5 lớp'] = scores_of(pack_A, X_test_s)
+ALL_BRANCHES = ['AE', 'Cây', '5 lớp']
+CONF_AVAIL = [b for b in ALL_BRANCHES if b != PRIMARY]
+print(f"   PRIMARY='{PRIMARY}' | CONF={CONF_AVAIL}")
+
+
+# ==========================================
+# 5. CONFORMAL
+# ==========================================
+def normal_pvalue(ref_scores, s):
+    ref = np.sort(ref_scores)
+    return (len(ref) - np.searchsorted(ref, s, side='left') + 1) / (len(ref) + 1)
+
+
+ref_norm = (y_val[idx_a] == 0)
+
+
+def compute_pvalues(sv, st):
+    pv_v, pv_t = {}, {}
+    ref_all = {k: sv[k][idx_a][ref_norm] for k in sv}
+    for k in sv:
+        pv_v[k] = normal_pvalue(ref_all[k], sv[k])
+        pv_t[k] = normal_pvalue(ref_all[k], st[k])
+    return pv_v, pv_t
+
+
+def fuse(pv, branches):
+    return np.min(np.column_stack([pv[b] for b in branches]), axis=1)
+
+
+def _balanced_quantile(p_nb, q):
+    return max(float(np.quantile(p_nb, q)), 1e-12)
+
+
+def calibrate(pv_v, alpha): return _balanced_quantile(pv_v[NB], alpha)
+def _tau(p, q): return _balanced_quantile(p[NB], q)
+
+
+def confirm_score(pvT, pvC, taus):
+    ts, tw, tc = taus
+    return np.minimum(pvT / ts, np.maximum(pvT / tw, pvC / tc))
+
+
+def confirm_taus(pv_v, confirmers, levels):
+    return (_tau(pv_v[PRIMARY], levels[0]), _tau(pv_v[PRIMARY], levels[1]),
+            _tau(fuse(pv_v, confirmers), levels[2]))
+
+
+def _balanced_fpr_b(flag_b): return float(flag_b[yb == 0].mean())
+
+
+def tune_confirm(pv_v, confirmers, alpha):
+    pvT, pvC = pv_v[PRIMARY], fuse(pv_v, confirmers)
+    best = None
+    for a_s in (0.25, 0.5, 0.75, 1.0):
+        for a_w in (1, 2, 3, 4):
+            for a_c in (0.2, 0.3, 0.5):
+                levels = (a_s * alpha, min(a_w * alpha, 0.5), a_c)
+                taus = (_tau(pvT, levels[0]), _tau(pvT, levels[1]), _tau(pvC, levels[2]))
+                flag = confirm_score(pvT, pvC, taus)[idx_b] <= 1
+                fpr, rec = _balanced_fpr_b(flag), flag[yb == 1].mean()
+                if fpr <= alpha + 0.005 and (best is None or (rec, -fpr) > (best[0], -best[1])):
+                    best = (rec, fpr, levels)
+    return best
+
+
+def best_confirmers(pv_v, alpha):
+    best, best_sub = None, None
+    for r in range(1, len(CONF_AVAIL) + 1):
+        for sub in combinations(CONF_AVAIL, r):
+            res = tune_confirm(pv_v, list(sub), alpha)
+            if res and (best is None or (res[0], -res[1]) > (best[0], -best[1])):
+                best, best_sub = res, list(sub)
+    return (best_sub, best[2]) if best else (list(CONF_AVAIL), (alpha, alpha, 1.0))
+
+
+def apply_confirm(pv_v, pv_t, confirmers, levels):
+    taus = confirm_taus(pv_v, confirmers, levels)
+    return (confirm_score(pv_v[PRIMARY], fuse(pv_v, confirmers), taus),
+            confirm_score(pv_t[PRIMARY], fuse(pv_t, confirmers), taus))
+
+
+def report(label, pred, score=None):
+    pred = np.asarray(pred)
+    for tag, ix in EV.items():
+        at = rank_txt(y_test[ix], score[ix]) if score is not None else ''
+        print(f"[{tag:<10}] {label:<30} | {metrics_line(y_test[ix], pred[ix])}{at}")
+
+
+pv_val_A, pv_test_A = compute_pvalues(sc_val, sc_test)
+
+print("\n" + "=" * 120)
+print("BẢNG 1 - PHASE A")
+print("=" * 120)
+for b in ALL_BRANCHES:
+    for a in ALPHAS:
+        tau = calibrate(pv_val_A[b], a)
+        report(f"{b} a={a}", pv_test_A[b] <= tau, -pv_test_A[b])
+    print("-" * 120)
+
+print("\nBẢNG 2 - XÁC NHẬN")
+print("=" * 120)
+chosen = {}
+for a in ALPHAS:
+    conf, lev = best_confirmers(pv_val_A, a)
+    chosen[a] = (conf, lev)
+    sv, st = apply_confirm(pv_val_A, pv_test_A, conf, lev)
+    report(f"Xác nhận a={a} {conf}", st <= 1, -st)
+
+
+# ==========================================
+# 6. PHASE B
+# ==========================================
+if REFIT_ON_ALL_FAMILIES:
+    print(f"\n[Phase B] Refit với VAL attack...")
+    att = (y_val == 1)
+    pack_B = fit_all(np.vstack([X_fit_s, X_val_s[att]]), np.r_[y_fit, y_val[att]],
+                     np.r_[fam_fit, fam_val[att]], np.r_[c_fit, c_val[att]],
+                     np.r_[src_svc_fit, src_svc_val[att]])
+    sv_B, st_B = dict(sc_val), dict(sc_test)
+    sv_B['Cây'], sv_B['5 lớp'] = scores_of(pack_B, X_val_s)
+    st_B['Cây'], st_B['5 lớp'] = scores_of(pack_B, X_test_s)
+    pv_val_F, pv_test_F = compute_pvalues(sv_B, st_B)
+    phase = 'B'
+else:
+    pack_B, pv_val_F, pv_test_F, phase = pack_A, pv_val_A, pv_test_A, 'A'
+
+print("\n" + "=" * 120)
+print(f"BẢNG 3 - HỆ THỐNG CUỐI (phase {phase})")
+print("=" * 120)
+for a in ALPHAS:
+    conf, lev = chosen[a]
+    _, st_F = apply_confirm(pv_val_F, pv_test_F, conf, lev)
+    report(f"{PRIMARY} thuần a={a}", pv_test_F[PRIMARY] <= calibrate(pv_val_F[PRIMARY], a), -pv_test_F[PRIMARY])
+    report(f"Xác nhận a={a} {conf}", st_F <= 1, -st_F)
+    print("-" * 120)
+
+conf_final, lev_final = chosen[FINAL_ALPHA]
+sv_final, st_final = apply_confirm(pv_val_F, pv_test_F, conf_final, lev_final)
+tau_tree = calibrate(pv_val_F[PRIMARY], FINAL_ALPHA)
+pred_tree = (pv_test_F[PRIMARY] <= tau_tree)
+pred_conf = (st_final <= 1.0)
+pred_final_all = (pred_conf if FINAL_SYSTEM == 'confirm' else pred_tree).astype(int)
+print(f"\nHỆ THỐNG CUỐI = '{FINAL_SYSTEM}', PRIMARY='{PRIMARY}', CONF={conf_final}")
+
+
+# ==========================================
+# 7. CHẨN ĐOÁN
+# ==========================================
+branch_pred = {b: (pv_test_F[b] <= calibrate(pv_val_F[b], FINAL_ALPHA)).astype(int) for b in ALL_BRANCHES}
+branch_pred['HỆ THỐNG'] = pred_final_all
+fit_svc = pd.DataFrame({'svc': svc_fit, 'att': y_fit}).groupby('svc')['att'].agg(n='size', rate='mean')
+fit_svc['n_normal'] = fit_svc['n'] * (1.0 - fit_svc['rate'])
+
+for tag, ix in EV.items():
+    print("\n" + "#" * 40 + f" CHẨN ĐOÁN [{tag}] " + "#" * 40)
+    yy, cat_t = y_test[ix], cat_test_names[ix]
+    print("RECALL NHÓM:")
+    for name, p in branch_pred.items():
+        pd_ = p[ix]
+        parts = [f"{c}={pd_[cat_t == c].mean():6.1%}" for c in CAT_ORDER[1:] if (cat_t == c).any()]
+        print(f"   {name:<10} " + " | ".join(parts) + f" | FPR(normal)={pd_[yy == 0].mean():.1%}")
+    print("\nRECALL TỪNG HỌ:")
+    frows = []
+    for f in np.unique(fam_test[ix]):
+        m = fam_test[ix] == f
+        if y_test[ix][m].max() == 1 and m.sum() >= 20:
+            r = {'họ': f, 'n': int(m.sum())}
+            for name, p in branch_pred.items(): r[name] = round(float(p[ix][m].mean()), 3)
+            frows.append(r)
+    print(pd.DataFrame(frows).sort_values('HỆ THỐNG').to_string(index=False))
+    print("\nBáo cáo:")
+    print(classification_report(yy, pred_final_all[ix], zero_division=0))
+
+
+# ==========================================
+# 8. PHÂN MỨC — đã fix bug
+# ==========================================
+TIER_LABEL = {0: 'Bình thường', 1: 'Mức 1 - Auto-isolate', 2: 'Mức 2 - Review', 3: 'Mức 3 - Watch'}
+KNOWN_SERVICES = np.array(sorted(fit_svc.index), dtype=object)
+THIN_SERVICES = np.array(sorted(fit_svc.index[(fit_svc['n_normal'] < THIN_MIN_NORMAL) |
+                                              (fit_svc['rate'] > THIN_ATT_RATE)]), dtype=object)
+KNOWN_PROTOS_SET = set(PROTOS)
+
+
+def thin_mask(svc):
+    svc = np.asarray(svc, dtype=object)
+    return np.isin(svc, THIN_SERVICES) | ~np.isin(svc, KNOWN_SERVICES)
+
+
+def make_tier_cfg(pv_val, alert_val, svc_v):
+    best = None
+    for a in sorted(TIER1_ALPHA_GRID, reverse=True):
+        t1 = {'Cây': calibrate(pv_val['Cây'], a), '5 lớp': calibrate(pv_val['5 lớp'], a)}
+        m1 = alert_val & (pv_val['Cây'] <= t1['Cây']) & (pv_val['5 lớp'] <= t1['5 lớp']) & ~thin_mask(svc_v)
+        fpr = float(m1[NB].mean())
+        best = {'a1': a, 't1': t1, 'fpr_val_t1': fpr}
+        if fpr <= TIER1_FPR_TARGET: break
+    best['t3'] = {'5 lớp': calibrate(pv_val['5 lớp'], TIER3_ALPHA), 'AE': calibrate(pv_val['AE'], TIER3_ALPHA)}
+    return best
+
+
+def assign_tiers(pv, alert, cfg, svc, proto):
+    t1, t3 = cfg['t1'], cfg['t3']
+    ok1 = (pv['Cây'] <= t1['Cây']) & (pv['5 lớp'] <= t1['5 lớp']) & ~thin_mask(svc)
+    tier = np.zeros(len(alert), dtype=int)
+    tier[alert & ok1] = 1
+    tier[alert & ~ok1] = 2
+    if USE_TIER3:
+        tier[~alert & ((pv['5 lớp'] <= t3['5 lớp']) | (pv['AE'] <= t3['AE']))] = 3
+    if USE_TIER_ROUTING:
+        unknown = ~np.isin(proto, list(KNOWN_PROTOS_SET))
+        tier[(tier == 1) & unknown] = 2
+    return tier
+
+
+def tier_table(tier, y, cat_true, cat_pred):
+    rows = []
+    for t in (1, 2, 3, 0):
+        m = tier == t; n = int(m.sum()); att_ = (y[m] == 1)
+        r = {'tầng': TIER_LABEL[t], 'n': n, 'tỷ_trọng': round(n / len(y), 3),
+             'tấn_công': int(att_.sum()), 'normal': int((~att_).sum()),
+             'tỷ_lệ_tấn_công': round(float(att_.mean()), 3) if n else np.nan,
+             'đúng_nhóm': (round(float((cat_pred[m][att_] == cat_true[m][att_]).mean()), 3)
+                          if (t == 1 and att_.any()) else np.nan)}
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+
+print("\n" + "=" * 120)
+print("BẢNG 4 - PHÂN MỨC (đã fix)")
+print("=" * 120)
+pred_cat_test = category_of(pack_B, X_test_s)
+val_alert = ((sv_final <= 1) if FINAL_SYSTEM == 'confirm' else (pv_val_F[PRIMARY] <= tau_tree)).astype(bool)
+cfg_base = make_tier_cfg(pv_val_F, val_alert, svc_val)
+tier_test = assign_tiers(pv_test_F, pred_final_all.astype(bool), cfg_base, svc_test, proto_test)
+for tag, ix in EV.items():
+    print(f"\n[{tag}]")
+    print(tier_table(tier_test[ix], y_test[ix], cat_test_names[ix], pred_cat_test[ix]).to_string(index=False))
+
+
+# ==========================================
+# 9. TẦNG 5
+# ==========================================
+chunk_cd = chunk_ids(fam_test[idx_cd], t_test[idx_cd])
+
+
+def make_split(rep):
+    s = chunk_split(fam_test[idx_cd], chunk_cd, [FEEDBACK_POOL_FRAC, 1.0 - FEEDBACK_POOL_FRAC], SEED + rep)
+    return idx_cd[s == 0], idx_cd[s == 1]
+
+
+idx_pool, idx_eval = make_split(0)
+y_eval, cat_eval = y_test[idx_eval], cat_test_names[idx_eval]
+svc_eval, fam_eval = svc_test[idx_eval], fam_test[idx_eval]
+
+tier_fb_test = tier_test.copy()
+pred_fb_all = pred_final_all.copy()
+pred_cat_fb_test = pred_cat_test.copy()
+score_fb_test = st_final if FINAL_SYSTEM == 'confirm' else pv_test_F[PRIMARY] / tau_tree
+
+if USE_FEEDBACK:
+    print("\n" + "=" * 120)
+    print(f"BẢNG 5 - TẦNG 5: strategy='{FEEDBACK_STRATEGY_FINAL}', K={FEEDBACK_K_FINAL}, "
+          f"fusion={T5_FUSION_AE_WEIGHT:.2f}·rank(AE) + {1-T5_FUSION_AE_WEIGHT:.2f}·rank(fast)")
+    print(f"  Threshold: {'POOL-Benign α='+str(POOL_BENIGN_ALPHA) if USE_POOL_THRESHOLD else 'VAL_b α='+str(FINAL_ALPHA)}")
+    print("=" * 120)
+    ALERT_TIERS_FB = (1, 2, 3)
+    n_cand = int(np.isin(tier_test[idx_pool], ALERT_TIERS_FB).sum())
+    print(f"POOL={len(idx_pool)} (alert: {n_cand}) | EVAL={len(idx_eval)} | FINAL={len(idx_fin)}")
+    print(f"POOL benign: {(y_test[idx_pool] == 0).sum():,} | POOL attack: {(y_test[idx_pool] == 1).sum():,}")
+
+    att_v = (y_val == 1)
+    X_base = np.vstack([X_fit_s, X_val_s[att_v]]) if REFIT_ON_ALL_FAMILIES else X_fit_s
+    y_base = np.r_[y_fit, y_val[att_v]] if REFIT_ON_ALL_FAMILIES else y_fit
+    fam_base = np.r_[fam_fit, fam_val[att_v]] if REFIT_ON_ALL_FAMILIES else fam_fit
+    c_base = np.r_[c_fit, c_val[att_v]] if REFIT_ON_ALL_FAMILIES else c_fit
+    svc_base = np.r_[src_svc_fit, src_svc_val[att_v]] if REFIT_ON_ALL_FAMILIES else src_svc_fit
+    sw_base = service_balance_weights(svc_base, y_base) if SERVICE_BALANCE_WEIGHT else np.ones(len(y_base))
+
+    def select_feedback(strategy, K, pool, seed):
+        if K <= 0: return np.array([], dtype=int)
+        r = np.random.RandomState(seed)
+        cand = pool if strategy == 'random_all' else pool[np.isin(tier_test[pool], ALERT_TIERS_FB)]
+        if len(cand) == 0: return np.array([], dtype=int)
+        k = min(K, len(cand))
+        return r.choice(cand, size=k, replace=False)
+
+    def fast_learner(idx_fb, rep=0):
+        if len(idx_fb):
+            X_ = np.vstack([X_base, X_test_s[idx_fb]])
+            y_ = np.r_[y_base, y_test[idx_fb]]
+            w_ = np.r_[sw_base, np.full(len(idx_fb), FEEDBACK_WEIGHT)]
+        else:
+            X_, y_, w_ = X_base, y_base, sw_base
+        m = LGBMClassifier(n_estimators=FEEDBACK_FAST_TREES, num_leaves=63, learning_rate=0.05, subsample=0.8,
+                           subsample_freq=1, colsample_bytree=0.8, class_weight='balanced',
+                           n_jobs=-1, random_state=SEED + rep, verbose=-1)
+        m.fit(X_, y_, sample_weight=w_)
+        return m.predict_proba(X_val_s)[:, 1], m.predict_proba(X_test_s)[:, 1]
+
+    def _rec(p, mask): return float(p[mask].mean()) if mask.any() else np.nan
+
+    def eval_point(sv, st, idx_ev):
+        tau = float(np.quantile(sv[NB], 1.0 - FINAL_ALPHA))
+        p = (st > tau).astype(int)[idx_ev]
+        ye, ce = y_test[idx_ev], cat_test_names[idx_ev]
+        neg = ye == 0
+        return {'Acc': accuracy_score(ye, p), 'F1': f1_score(ye, p), 'Rec': _rec(p, ye == 1),
+                'FPR': _rec(p, neg), 'Rec_DoS': _rec(p, ce == 'DoS'), 'Rec_Other': _rec(p, ce == 'Other')}
+
+    Ks = sorted(k for k in set(FEEDBACK_K_CURVE) if k > 0)
+    print(f"\n(a) ĐƯỜNG CONG SỐ NHÃN ({FEEDBACK_REPEATS} lần lặp).")
+    raw_curve = []
+    for rep in range(FEEDBACK_REPEATS):
+        pool_r, eval_r = make_split(rep)
+        sv0, st0 = fast_learner(np.array([], dtype=int), rep)
+        raw_curve.append({'rep': rep, 'chiến_lược': '(không phản hồi)', 'K': 0, **eval_point(sv0, st0, eval_r)})
+        for strat in FEEDBACK_STRATEGIES:
+            for K in Ks:
+                fb_ = select_feedback(strat, K, pool_r, SEED + 1000 * rep + K)
+                sv_, st_ = fast_learner(fb_, rep)
+                raw_curve.append({'rep': rep, 'chiến_lược': strat, 'K': int(len(fb_)), **eval_point(sv_, st_, eval_r)})
+        print(f"    ... xong lần {rep + 1}/{FEEDBACK_REPEATS}")
+    raw_df = pd.DataFrame(raw_curve)
+    agg = (raw_df[raw_df.K > 0].groupby(['chiến_lược', 'K'])
+           .agg(FPR=('FPR', 'mean'), Rec=('Rec', 'mean'), F1=('F1', 'mean')).round(4).reset_index())
+    print(agg.to_string(index=False))
+
+    idx_fb = select_feedback(FEEDBACK_STRATEGY_FINAL, FEEDBACK_K_FINAL, idx_pool, SEED + FEEDBACK_K_FINAL)
+    if len(idx_fb) > 0:
+        n_norm_fb = int((y_test[idx_fb] == 0).sum())
+        print(f"\n(b) TÍCH HỢP: K={len(idx_fb)} nhãn (normal={n_norm_fb}, attack={len(idx_fb) - n_norm_fb})")
+        c_fb = np.array([cat_id[c] for c in cat_test_names[idx_fb]])
+        fb_src_svc = np.char.add("UNSW|", svc_test[idx_fb].astype(str))
+        boost = np.r_[np.ones(len(y_base)), np.full(len(idx_fb), FEEDBACK_WEIGHT)]
+        pack_C = fit_all(np.vstack([X_base, X_test_s[idx_fb]]), np.r_[y_base, y_test[idx_fb]],
+                         np.r_[fam_base, fam_test[idx_fb]], np.r_[c_base, c_fb],
+                         np.r_[svc_base, fb_src_svc], boost=boost)
+        sv_C, st_C = dict(sc_val), dict(sc_test)
+        sv_C['Cây'], sv_C['5 lớp'] = scores_of(pack_C, X_val_s)
+        st_C['Cây'], st_C['5 lớp'] = scores_of(pack_C, X_test_s)
+        pv_val_G, pv_test_G = compute_pvalues(sv_C, st_C)
+
+        if FINAL_SYSTEM == 'confirm':
+            sv_G, st_G = apply_confirm(pv_val_G, pv_test_G, conf_final, lev_final)
+            pred_fb_all, val_alert_G, score_fb_test = (st_G <= 1).astype(int), (sv_G <= 1), st_G
+        else:
+            fast_val_scores, fast_test_scores = fast_learner(idx_fb, rep=0)
+
+            def _rank_norm(x): return rankdata(x) / (len(x) + 1.0)
+            attack_pv_val = -pv_val_G[PRIMARY]
+            attack_pv_test = -pv_test_G[PRIMARY]
+
+            fused_val = (T5_FUSION_AE_WEIGHT * _rank_norm(attack_pv_val)
+                         + (1 - T5_FUSION_AE_WEIGHT) * _rank_norm(fast_val_scores))
+            fused_test = (T5_FUSION_AE_WEIGHT * _rank_norm(attack_pv_test)
+                          + (1 - T5_FUSION_AE_WEIGHT) * _rank_norm(fast_test_scores))
+
+            if USE_POOL_THRESHOLD:
+                pool_benign_scores = fused_test[idx_pool][y_test[idx_pool] == 0]
+                tau_G = float(np.quantile(pool_benign_scores, 1.0 - POOL_BENIGN_ALPHA))
+                print(f"    [POOL-cal] tau={tau_G:.4f}, target_FPR={POOL_BENIGN_ALPHA:.1%}, "
+                      f"n_pool_benign={len(pool_benign_scores)}")
+            else:
+                tau_G = float(np.quantile(fused_val[NB], 1.0 - FINAL_ALPHA))
+
+            pred_fb_all = (fused_test > tau_G).astype(int)
+            val_alert_G = (fused_val > tau_G)
+            score_fb_test = 1.0 - fused_test
+
+        cfg_G = make_tier_cfg(pv_val_G, val_alert_G, svc_val)
+        tier_fb_test = assign_tiers(pv_test_G, pred_fb_all.astype(bool), cfg_G, svc_test, proto_test)
+        pred_cat_fb_test = category_of(pack_C, X_test_s)
+
+        def eval_block(name, pred, score):
+            p = np.asarray(pred).astype(int)[idx_eval]
+            neg = y_eval == 0
+            r = {'hệ thống': name, 'Acc': round(accuracy_score(y_eval, p), 4),
+                 'Prec': round(precision_score(y_eval, p, zero_division=0), 4),
+                 'Rec': round(recall_score(y_eval, p, zero_division=0), 4),
+                 'F1': round(f1_score(y_eval, p), 4), 'FPR': round(float(p[neg].mean()), 4),
+                 'AUC': round(roc_auc_score(y_eval, -score[idx_eval]), 4)}
+            return r
+
+        print(f"\n(c) SO SÁNH TRÊN EVAL:")
+        cmp_df = pd.DataFrame([eval_block('Cơ sở', pred_final_all, st_final),
+                               eval_block(f'+ Tầng 5 (K={len(idx_fb)})', pred_fb_all, score_fb_test)])
+        print(cmp_df.T.to_string(header=False))
+
+        print("\n    Họ UNSW trên EVAL:")
+        frows = []
+        for f in np.unique(fam_eval):
+            m = fam_eval == f
+            if y_eval[m].max() == 1 and m.sum() >= 20:
+                frows.append({'họ': f, 'n': int(m.sum()),
+                              'cơ_sở': round(float(pred_final_all[idx_eval][m].mean()), 3),
+                              '+T5': round(float(pred_fb_all[idx_eval][m].mean()), 3)})
+        print(pd.DataFrame(frows).sort_values('cơ_sở').to_string(index=False))
+
+        print("\n    Phân mức EVAL - CƠ SỞ:")
+        print(tier_table(tier_test[idx_eval], y_eval, cat_eval, pred_cat_test[idx_eval]).to_string(index=False))
+        print("    Phân mức EVAL - +TẦNG 5:")
+        print(tier_table(tier_fb_test[idx_eval], y_eval, cat_eval, pred_cat_fb_test[idx_eval]).to_string(index=False))
+
+
+# ==========================================
+# 10. LƯU FINAL
+# ==========================================
+np.savez('final_hidden_self_unsw.npz',
+         y=y_test[idx_fin], pred=pred_final_all[idx_fin],
+         pred_tree=pred_tree[idx_fin].astype(int), cat=cat_test_names[idx_fin], fam=fam_test[idx_fin],
+         tier=tier_test[idx_fin], pred_cat=pred_cat_test[idx_fin], score=st_final[idx_fin],
+         pred_fb=pred_fb_all[idx_fin], tier_fb=tier_fb_test[idx_fin],
+         pred_cat_fb=pred_cat_fb_test[idx_fin], score_fb=np.asarray(score_fb_test)[idx_fin])
+
+print(f"\n🔒 FINAL đã lưu vào 'final_hidden_self_unsw.npz'")
+print(f"\n[SELF-UNSW SUMMARY] adv_AUC={adv_auc_fit_dev:.4f} | PRIMARY='{PRIMARY}' | FINAL_SYSTEM='{FINAL_SYSTEM}'")
+print(f"  AE-ensemble={comp_names} | K={FEEDBACK_K_FINAL} | w_AE={T5_FUSION_AE_WEIGHT}")
+print(f"  Threshold: {'POOL-Benign α='+str(POOL_BENIGN_ALPHA) if USE_POOL_THRESHOLD else 'VAL_b α='+str(FINAL_ALPHA)}")
