@@ -1,10 +1,7 @@
 # pip install xgboost lightgbm
 #
-# SELF-MODE UNSW-NB15 (single-file, no LODO)
-# Train + Test trên cùng file NF-UNSW-NB15-v3.csv
-# Split 4 tập: FIT 60% / VAL 20% / DEV 10% / FINAL 10%
-# Kỳ vọng: adv_AUC ~0.55-0.70, PRIMARY='Cây', F1 base ~0.93-0.96, F1 +T5 ~0.95
-# ĐÃ FIX: bug svc/proto (Mức 1 hoạt động)
+# SELF-MODE UNSW-NB15
+# ĐÃ SỬA: thêm T5_AUTO_DISABLE, T5_DISABLE_MARGIN, T5_MIN_TUNE_SAMPLES vào CONFIG
 
 import os, re, warnings
 from itertools import combinations
@@ -49,7 +46,7 @@ if not os.path.isfile(UNSW_PATH):
 print(f"[Resolve] {UNSW_PATH} ({os.path.getsize(UNSW_PATH)/1e6:.1f} MB)")
 
 CHUNKSIZE = 1_000_000
-ATT_CAP, BEN_CAP = 8000, 60000   # ★ UNSW caps
+ATT_CAP, BEN_CAP = 8000, 60000
 N_CHUNKS = 40
 
 TOP_SERVICES = 25
@@ -101,7 +98,7 @@ USE_TIER_ROUTING = True
 USE_FEEDBACK = True
 FEEDBACK_POOL_FRAC = 0.5
 FEEDBACK_STRATEGY_FINAL = 'random_all'
-FEEDBACK_K_FINAL = 500                          # ★ 500 (DEV nhỏ ~10,600)
+FEEDBACK_K_FINAL = 500
 FEEDBACK_K_CURVE = [50, 200, 500, 1000]
 FEEDBACK_STRATEGIES = ['random_all']
 FEEDBACK_REPEATS = 3
@@ -110,6 +107,14 @@ FEEDBACK_FAST_TREES = 200
 T5_FUSION_AE_WEIGHT = 0.15
 USE_POOL_THRESHOLD = True
 POOL_BENIGN_ALPHA = 0.06
+
+# ==========================================
+# ★★★ FIX: THÊM 3 BIẾN CÒN THIẾU ★★★
+# ==========================================
+T5_AUTO_DISABLE = True
+T5_DISABLE_MARGIN = 0.005
+T5_MIN_TUNE_SAMPLES = 100
+# ==========================================
 
 
 # ==========================================
@@ -167,9 +172,12 @@ def rank_txt(y, score):
 # 1. LOAD + SPLIT 4 TẬP
 # ==========================================
 def load_sampled(path, att_cap, ben_cap, seed, name):
+    global N_GOC, ATTACK_RATE_GOC
     r = np.random.RandomState(seed)
     cnt = pd.read_csv(path, usecols=['Attack'])['Attack'].astype(str).value_counts()
     n_att, n_all = int(cnt[[a for a in cnt.index if is_att([a])[0]]].sum()), int(cnt.sum())
+    N_GOC = n_all
+    ATTACK_RATE_GOC = n_att / n_all
     print(f"[{name}] {n_all:,} dòng | attack rate thực = {n_att / n_all:.2%}")
     cap_of = lambda a: att_cap if is_att([a])[0] else ben_cap
     prob = {a: min(1.0, 1.15 * cap_of(a) / n) for a, n in cnt.items()}
@@ -251,10 +259,12 @@ NUM_COLS = [c for c in common if c not in DROP and c not in CAT_NF and c not in 
 MASK_USED = [c for c in FLAG_MASK if c in common]
 print(f"\nCột số chung: {len(NUM_COLS)}")
 
+sess_cols_in_X = [c for c in NUM_COLS if c.startswith('sess_')]
+print(f"   Session features = {len(sess_cols_in_X)} (UNSW không dùng Session)")
+
 
 def svc_str(df):
     return np.floor(df['L7_PROTO'].astype(float)).astype(int).astype(str).values
-
 
 def proto_str(df):
     return df['PROTOCOL'].astype(float).astype(int).astype(str).values
@@ -282,6 +292,20 @@ HEAVY = [c for c in _Xb.columns if _Xb[c].min() >= 0 and _Xb[c].max() > 1e3]
 PROTOS = sorted(set(proto_str(fit_df_ref)))
 TOP_SVC = list(pd.Series(svc_str(fit_df_ref)).value_counts().index[:TOP_SERVICES])
 
+# ===== LOG #1 =====
+print(f"\n[FEATURE INFO — UNSW]")
+print(f"   NUM_COLS        = {len(NUM_COLS)}")
+print(f"   MASK_USED       = {len(MASK_USED)} → {MASK_USED}")
+print(f"   |PROTOS|        = {len(PROTOS)}")
+print(f"   PROTOS (5 đầu)  = {PROTOS[:5]}")
+print(f"   PROTOS (5 cuối) = {PROTOS[-5:]}")
+print(f"   |TOP_SVC|       = {len(TOP_SVC)}")
+print(f"   TOP_SVC (5 đầu) = {TOP_SVC[:5]}")
+print(f"   HEAVY features  = {len(HEAVY)}")
+_Xb_check = base_numeric(fit_df_ref)
+print(f"   base_numeric    = {_Xb_check.shape[1]} cột")
+# =================
+
 
 def encode_cats(df):
     sv, pr, out = svc_str(df), proto_str(df), {}
@@ -301,6 +325,7 @@ def build_matrix(df):
 
 X_ids_full, X_test_full = build_matrix(ids), build_matrix(te)
 feat_names = list(X_ids_full.columns)
+print(f"   feat_names ban đầu = {len(feat_names)} (sau encode_cats)")
 scaler = StandardScaler().fit(X_ids_full.iloc[idx_fit].astype(float))
 
 
@@ -389,6 +414,19 @@ def adversarial_group_filter(Xf, Xv, Xt, names, yf, yv):
     ok = [h for h in hist if h['val_AUC'] >= base_val - ADV_VAL_TOL] or hist[:1]
     best = min(ok, key=lambda h: h['adv_AUC'])
     print(f"   ✅ Chọn: {best['n_feat']} feat, adv_AUC={best['adv_AUC']:.3f}")
+
+    # ===== LOG #4 =====
+    initial_groups = pd.Series([group_of(n) for n in names]).value_counts()
+    final_cols = best['cols']
+    final_groups = pd.Series([group_of(names[i]) for i in final_cols]).value_counts()
+    print(f"\n[ADVERSARIAL DROP CHI TIẾT — UNSW]")
+    for g in initial_groups.index:
+        n_before = int(initial_groups[g])
+        n_after = int(final_groups.get(g, 0))
+        marker = "⛔" if n_after == 0 else "✓ "
+        print(f"   {marker} {g:<15} {n_before:3d} → {n_after:3d}")
+    # =================
+
     return [int(i) for i in best['cols']], float(best['adv_AUC'])
 
 
@@ -396,8 +434,46 @@ if USE_ADVERSARIAL:
     print(f"\n[Adversarial] FIT vs DEV (cùng UNSW)...")
     keep, adv_auc_fit_dev = adversarial_group_filter(X_fit_s, X_val_s, X_test_s[idx_cd], feat_names, y_fit, y_val)
     X_fit_s, X_val_s, X_test_s = X_fit_s[:, keep], X_val_s[:, keep], X_test_s[:, keep]
+    feat_used = [feat_names[i] for i in keep]
+    sess_kept = [f for f in feat_used if f.startswith('sess_')]
+    print(f"   Session features giữ lại: {len(sess_kept)}/{len(sess_cols_in_X)}")
+else:
+    adv_auc_fit_dev, _ = adv_auc(X_fit_s, X_test_s[idx_cd])
+    sess_kept = sess_cols_in_X
+
 D = X_fit_s.shape[1]
-print(f"\nSố đặc trưng: {D} | adv_AUC(FIT vs DEV) = {adv_auc_fit_dev:.4f}")
+print(f"Số đặc trưng: {D} | adv_AUC = {adv_auc_fit_dev:.4f}")
+
+# ===== LOG #3 =====
+n_F0 = len(NUM_COLS) - len(sess_cols_in_X)
+n_S  = len(sess_cols_in_X)
+n_R  = 4
+n_B  = 6 * len(MASK_USED)
+n_P  = len(PROTOS) + 1
+n_L  = len(TOP_SVC) + 1
+n_total = n_F0 + n_S + n_R + n_B + n_P + n_L
+n_adv = n_total - D
+print(f"\n[PHÂN RÃ ĐẶC TRƯNG — UNSW]")
+print(f"   |F0|  = {n_F0:3d}  (NUM_COLS - session)")
+print(f"   |S|   = {n_S:3d}  (Session Features = 0)")
+print(f"   |R|   = {n_R:3d}  (bytes_ratio, pkts_ratio, avg_in, avg_out)")
+print(f"   |B|   = {n_B:3d}  ({len(MASK_USED)} mask × 6 bit)")
+print(f"   |P|   = {n_P:3d}  (one-hot PROTOCOL: {len(PROTOS)} + 1 other)")
+print(f"   |L|   = {n_L:3d}  (one-hot L7: min(25,|Λ|) + 1 other)")
+print(f"   Tổng  = {n_total:3d}")
+print(f"   D_adv = {n_adv:3d}  (bị loại bởi Adversarial)")
+print(f"   D     = {D:3d}  ✓")
+# =================
+
+# Adaptive AE bottlenecks
+if D < 30:
+    AE_BOTTLENECKS = [4, 8, 12]
+    print(f"   AE_BOTTLENECKS adaptive (D<30): {AE_BOTTLENECKS}")
+elif D < 45:
+    AE_BOTTLENECKS = [6, 12, 18]
+    print(f"   AE_BOTTLENECKS adaptive (D<45): {AE_BOTTLENECKS}")
+else:
+    AE_BOTTLENECKS = [8, 16, 24]
 
 print("\n" + "=" * 80)
 if adv_auc_fit_dev > ADV_SHIFT_THRESHOLD:
@@ -407,6 +483,15 @@ else:
     PRIMARY = 'Cây'; FINAL_SYSTEM = 'confirm'
     print(f"✅ IN-DOMAIN -> PRIMARY='Cây', FINAL_SYSTEM='confirm'")
 print("=" * 80)
+
+# ===== LOG #5 =====
+print(f"\n[CHẾ ĐỘ VẬN HÀNH — UNSW]")
+print(f"   adv_AUC             = {adv_auc_fit_dev:.4f}")
+print(f"   ADV_SHIFT_THRESHOLD = {ADV_SHIFT_THRESHOLD}")
+print(f"   Chế độ              = {'SHIFT' if adv_auc_fit_dev > ADV_SHIFT_THRESHOLD else 'IN-DOMAIN'}")
+print(f"   PRIMARY             = {PRIMARY}")
+print(f"   FINAL_SYSTEM        = {FINAL_SYSTEM}")
+# =================
 
 sc_val, sc_test = {}, {}
 
@@ -771,7 +856,7 @@ for tag, ix in EV.items():
 
 
 # ==========================================
-# 8. PHÂN MỨC — đã fix bug
+# 8. PHÂN MỨC
 # ==========================================
 TIER_LABEL = {0: 'Bình thường', 1: 'Mức 1 - Auto-isolate', 2: 'Mức 2 - Review', 3: 'Mức 3 - Watch'}
 KNOWN_SERVICES = np.array(sorted(fit_svc.index), dtype=object)
@@ -825,7 +910,7 @@ def tier_table(tier, y, cat_true, cat_pred):
 
 
 print("\n" + "=" * 120)
-print("BẢNG 4 - PHÂN MỨC (đã fix)")
+print("BẢNG 4 - PHÂN MỨC")
 print("=" * 120)
 pred_cat_test = category_of(pack_B, X_test_s)
 val_alert = ((sv_final <= 1) if FINAL_SYSTEM == 'confirm' else (pv_val_F[PRIMARY] <= tau_tree)).astype(bool)
@@ -834,6 +919,19 @@ tier_test = assign_tiers(pv_test_F, pred_final_all.astype(bool), cfg_base, svc_t
 for tag, ix in EV.items():
     print(f"\n[{tag}]")
     print(tier_table(tier_test[ix], y_test[ix], cat_test_names[ix], pred_cat_test[ix]).to_string(index=False))
+
+    # ===== LOG #6 =====
+    t1_mask = tier_test[ix] == 1
+    n_t1 = int(t1_mask.sum())
+    if n_t1 > 0:
+        t1_attack = int((y_test[ix][t1_mask] == 1).sum())
+        t1_normal = int((y_test[ix][t1_mask] == 0).sum())
+        n_total_normal = int((y_test[ix] == 0).sum())
+        print(f"   [MỨC 1 — METRICS]")
+        print(f"      Precision Mức 1     = {t1_attack/n_t1:.4f}  ({t1_attack}/{n_t1})")
+        print(f"      FPR toàn cục Mức 1  = {t1_normal/n_total_normal:.4f}  ({t1_normal}/{n_total_normal})")
+        print(f"      FPR nội bộ Mức 1    = {t1_normal/n_t1:.4f}  ({t1_normal}/{n_t1})")
+    # =================
 
 
 # ==========================================
@@ -855,6 +953,9 @@ tier_fb_test = tier_test.copy()
 pred_fb_all = pred_final_all.copy()
 pred_cat_fb_test = pred_cat_test.copy()
 score_fb_test = st_final if FINAL_SYSTEM == 'confirm' else pv_test_F[PRIMARY] / tau_tree
+
+T5_ENABLED = True
+T5_DECISION_INFO = {}
 
 if USE_FEEDBACK:
     print("\n" + "=" * 120)
@@ -970,6 +1071,36 @@ if USE_FEEDBACK:
         tier_fb_test = assign_tiers(pv_test_G, pred_fb_all.astype(bool), cfg_G, svc_test, proto_test)
         pred_cat_fb_test = category_of(pack_C, X_test_s)
 
+        # ===== LOG #7: Auto-disable decision =====
+        if T5_AUTO_DISABLE:
+            idx_tune = np.setdiff1d(idx_pool, idx_fb)
+            if len(idx_tune) >= T5_MIN_TUNE_SAMPLES:
+                y_tune = y_test[idx_tune]
+                p_base_tune = pred_final_all[idx_tune]
+                p_t5_tune = pred_fb_all[idx_tune]
+                if len(np.unique(y_tune)) == 2:
+                    f1_base_tune = f1_score(y_tune, p_base_tune)
+                    f1_t5_tune = f1_score(y_tune, p_t5_tune)
+                    delta_tune = f1_t5_tune - f1_base_tune
+                    T5_DECISION_INFO = {'f1_base': f1_base_tune, 'f1_t5': f1_t5_tune,
+                                        'delta': delta_tune, 'n_tune': len(idx_tune)}
+                    print(f"\n[T5 AUTO-DISABLE DECISION — UNSW]")
+                    print(f"   n_tune              = {len(idx_tune):,}")
+                    print(f"   F1 base (tuning)    = {f1_base_tune:.4f}")
+                    print(f"   F1 T5   (tuning)    = {f1_t5_tune:.4f}")
+                    print(f"   Δ_tune              = {delta_tune:+.4f}")
+                    print(f"   T5_DISABLE_MARGIN   = -{T5_DISABLE_MARGIN}")
+                    if delta_tune < -T5_DISABLE_MARGIN:
+                        T5_ENABLED = False
+                        pred_fb_all = pred_final_all.copy()
+                        tier_fb_test = tier_test.copy()
+                        pred_cat_fb_test = pred_cat_test.copy()
+                        score_fb_test = st_final.copy()
+                        print(f"   Quyết định          = AUTO-DISABLED")
+                    else:
+                        print(f"   Quyết định          = T5 ENABLED")
+        # ==========================================
+
         def eval_block(name, pred, score):
             p = np.asarray(pred).astype(int)[idx_eval]
             neg = y_eval == 0
@@ -1009,9 +1140,35 @@ np.savez('final_hidden_self_unsw.npz',
          pred_tree=pred_tree[idx_fin].astype(int), cat=cat_test_names[idx_fin], fam=fam_test[idx_fin],
          tier=tier_test[idx_fin], pred_cat=pred_cat_test[idx_fin], score=st_final[idx_fin],
          pred_fb=pred_fb_all[idx_fin], tier_fb=tier_fb_test[idx_fin],
-         pred_cat_fb=pred_cat_fb_test[idx_fin], score_fb=np.asarray(score_fb_test)[idx_fin])
+         pred_cat_fb=pred_cat_fb_test[idx_fin], score_fb=np.asarray(score_fb_test)[idx_fin],
+         t5_enabled=T5_ENABLED,
+         t5_delta_tune=T5_DECISION_INFO.get('delta', np.nan))
 
 print(f"\n🔒 FINAL đã lưu vào 'final_hidden_self_unsw.npz'")
-print(f"\n[SELF-UNSW SUMMARY] adv_AUC={adv_auc_fit_dev:.4f} | PRIMARY='{PRIMARY}' | FINAL_SYSTEM='{FINAL_SYSTEM}'")
-print(f"  AE-ensemble={comp_names} | K={FEEDBACK_K_FINAL} | w_AE={T5_FUSION_AE_WEIGHT}")
-print(f"  Threshold: {'POOL-Benign α='+str(POOL_BENIGN_ALPHA) if USE_POOL_THRESHOLD else 'VAL_b α='+str(FINAL_ALPHA)}")
+
+# ===== LOG #7b: Báo cáo tổng hợp cuối file =====
+print(f"\n{'='*70}")
+print(f"[BÁO CÁO TỔNG HỢP — UNSW-NB15]")
+print(f"{'='*70}")
+print(f"  Dòng gốc           : {N_GOC:,}")
+print(f"  Attack rate gốc    : {ATTACK_RATE_GOC:.2%}")
+print(f"  Dòng sau lấy mẫu   : {len(raw):,}")
+print(f"  Attack rate sau mẫu: {is_att(raw['Attack']).mean():.2%}")
+print(f"  FIT/VAL/DEV/FINAL  : {len(fit_df):,} / {len(val_df):,} / {len(dev_df):,} / {len(fin_df):,}")
+print(f"  NUM_COLS           : {len(NUM_COLS)}")
+print(f"  Session features   : {len(sess_cols_in_X)}")
+print(f"  |PROTOS| / |TOP_SVC|: {len(PROTOS)} / {len(TOP_SVC)}")
+print(f"  D cuối cùng        : {D}")
+print(f"  adv_AUC            : {adv_auc_fit_dev:.4f}")
+print(f"  Chế độ             : {'SHIFT' if adv_auc_fit_dev > ADV_SHIFT_THRESHOLD else 'IN-DOMAIN'}")
+print(f"  PRIMARY / FINAL    : {PRIMARY} / {FINAL_SYSTEM}")
+print(f"  FINAL_ALPHA        : {FINAL_ALPHA}")
+print(f"  FEEDBACK_K_FINAL   : {FEEDBACK_K_FINAL}")
+print(f"  POOL_BENIGN_ALPHA  : {POOL_BENIGN_ALPHA}")
+print(f"  FEEDBACK_STRATEGIES: {FEEDBACK_STRATEGIES}")
+print(f"  T5_AUTO_DISABLE    : {T5_AUTO_DISABLE}")
+print(f"  T5_DISABLE_MARGIN  : {T5_DISABLE_MARGIN}")
+print(f"  T5 enabled         : {T5_ENABLED}")
+print(f"  Δ_tune             : {T5_DECISION_INFO.get('delta', 'N/A')}")
+print(f"{'='*70}")
+# ===============================================
