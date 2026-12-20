@@ -1,11 +1,7 @@
 # pip install xgboost lightgbm
 #
 # SELF-IDS + SESSION v2 + AUTO-DISABLE
-# Fix 3 vấn đề:
-#   1. PROTECTED session features (adversarial không drop)
-#   2. Window 30s (từ 60s)
-#   3. Exfiltration features (Infilteration là data exfil, không phải scan)
-# Kỳ vọng: Infilteration recall 31.5% → 50-70%
+# ĐÃ THÊM: 7 đoạn log để chứng minh số liệu Chương 2
 
 import os, re, warnings
 from itertools import combinations
@@ -52,15 +48,11 @@ CHUNKSIZE = 1_000_000
 ATT_CAP, BEN_CAP = 20000, 200000
 N_CHUNKS = 40
 
-# ★ FIX 2: window 60 → 30
 SESSION_WINDOW_SEC = 30
 SESSION_MIN_FLOWS = 2
 USE_SESSION = True
-
-# ★ FIX 1: bảo vệ session group khỏi adversarial
 PROTECTED_GROUPS = ['session']
 
-# ★ T5 AUTO-DISABLE
 T5_AUTO_DISABLE = True
 T5_DISABLE_MARGIN = 0.005
 T5_MIN_TUNE_SAMPLES = 100
@@ -84,7 +76,6 @@ MIN_FEATURES = 15
 FORCE_DROP_GROUPS = ['ttl', 'tcp_win', 'l7']
 ADV_SHIFT_THRESHOLD = 0.85
 
-# ★ FIX 4: AE_BOTTLENECKS sẽ adaptive sau khi biết D
 AE_BOTTLENECKS = [8, 16, 24]
 AE_ENSEMBLE = 3
 AE_EPOCHS = 40
@@ -178,30 +169,27 @@ def rank_txt(y, score):
 
 
 # ==========================================
-# ★ SESSION FEATURES v2 (exfiltration + scan)
+# SESSION FEATURES v2
 # ==========================================
 def compute_session_features(df, time_col='FLOW_START_MILLISECONDS',
                               window_sec=SESSION_WINDOW_SEC, min_flows=SESSION_MIN_FLOWS):
-    """Cross-flow features: scan + exfiltration signals."""
     if not USE_SESSION or time_col not in df.columns or 'IPV4_SRC_ADDR' not in df.columns:
         print("   [Session] Bỏ qua")
         return df
-    
+
     df = df.copy()
     print(f"   [Session v2] window={window_sec}s, min_flows={min_flows}")
     df['_window'] = (df[time_col].astype(float) // (window_sec * 1000)).astype(np.int64)
-    
-    # --- Pre-compute flags ---
+
     if 'TCP_FLAGS' in df.columns:
         df['_is_syn'] = (df['TCP_FLAGS'].astype(float).astype(int) == 2).astype(float)
     if 'IN_BYTES' in df.columns and 'OUT_BYTES' in df.columns:
         df['_high_out'] = (df['OUT_BYTES'] > df['IN_BYTES']).astype(float)
     if 'IN_PKTS' in df.columns:
         df['_short'] = (df['IN_PKTS'] <= 2).astype(float)
-    
+
     grp = df.groupby(['IPV4_SRC_ADDR', '_window'], sort=False)
-    
-    # --- Basic aggregates ---
+
     agg_dict = {}
     if 'IPV4_DST_ADDR' in df.columns: agg_dict['sess_n_dst_ip'] = ('IPV4_DST_ADDR', 'nunique')
     if 'L4_DST_PORT' in df.columns: agg_dict['sess_n_dst_port'] = ('L4_DST_PORT', 'nunique')
@@ -221,24 +209,21 @@ def compute_session_features(df, time_col='FLOW_START_MILLISECONDS',
     if '_is_syn' in df.columns: agg_dict['sess_syn_ratio'] = ('_is_syn', 'mean')
     if '_high_out' in df.columns: agg_dict['sess_high_out_ratio'] = ('_high_out', 'mean')
     if '_short' in df.columns: agg_dict['sess_short_ratio'] = ('_short', 'mean')
-    
+
     sess = grp.agg(**agg_dict).reset_index()
     sess['sess_n_flows'] = grp.size().values
-    
-    # --- Derived ---
+
     sess['sess_dst_port_ratio'] = sess.get('sess_n_dst_port', 1) / sess['sess_n_flows'].clip(lower=1)
     sess['sess_dst_ip_ratio'] = sess.get('sess_n_dst_ip', 1) / sess['sess_n_flows'].clip(lower=1)
     sess['sess_flows_per_sec'] = sess['sess_n_flows'] / float(window_sec)
-    
-    # ★ Exfil indicators
+
     if 'sess_in_total' in sess.columns and 'sess_out_total' in sess.columns:
         sess['sess_out_in_ratio'] = sess['sess_out_total'] / (sess['sess_in_total'] + 1.0)
         sess['sess_bytes_asymmetry'] = (sess['sess_out_total'] - sess['sess_in_total']) / \
                                        (sess['sess_out_total'] + sess['sess_in_total'] + 1.0)
         sess['sess_out_per_flow'] = sess['sess_out_total'] / sess['sess_n_flows'].clip(lower=1)
         sess['sess_in_per_flow'] = sess['sess_in_total'] / sess['sess_n_flows'].clip(lower=1)
-    
-    # Port range & entropy
+
     if 'L4_DST_PORT' in df.columns:
         sess['sess_port_range'] = grp['L4_DST_PORT'].agg(
             lambda x: float(x.max() - x.min()) if len(x) > 1 else 0.0).values
@@ -247,19 +232,18 @@ def compute_session_features(df, time_col='FLOW_START_MILLISECONDS',
             vc = s.value_counts(normalize=True).values
             return float(-(vc * np.log2(vc + 1e-12)).sum())
         sess['sess_port_entropy'] = grp['L4_DST_PORT'].agg(_ent).values
-    
+
     sess['sess_is_multi'] = (sess['sess_n_flows'] >= min_flows).astype(float)
     small = sess['sess_n_flows'] < min_flows
     derived = [c for c in sess.columns if c.startswith('sess_') and c not in ('sess_n_flows', 'sess_is_multi')]
     sess.loc[small, derived] = np.nan
-    
-    # --- Merge ---
+
     df = df.merge(sess, on=['IPV4_SRC_ADDR', '_window'], how='left')
     df = df.drop(columns=['_window', '_is_syn', '_high_out', '_short'], errors='ignore')
-    
+
     sess_cols = [c for c in df.columns if c.startswith('sess_')]
     df[sess_cols] = df[sess_cols].fillna(0)
-    
+
     n_multi = int((df['sess_is_multi'] > 0).sum())
     print(f"   [Session v2] ✓ {len(sess_cols)} features | {n_multi:,}/{len(df):,} flow có session ≥ {min_flows}")
     print(f"   [Session v2] Exfil features: out_in_ratio, high_out_ratio, short_ratio, dur_mean/max")
@@ -270,9 +254,12 @@ def compute_session_features(df, time_col='FLOW_START_MILLISECONDS',
 # LOAD
 # ==========================================
 def load_sampled(path, att_cap, ben_cap, seed, name):
+    global N_GOC, ATTACK_RATE_GOC
     r = np.random.RandomState(seed)
     cnt = pd.read_csv(path, usecols=['Attack'])['Attack'].astype(str).value_counts()
     n_att, n_all = int(cnt[[a for a in cnt.index if is_att([a])[0]]].sum()), int(cnt.sum())
+    N_GOC = n_all
+    ATTACK_RATE_GOC = n_att / n_all
     print(f"[{name}] {n_all:,} dòng | attack rate thực = {n_att / n_all:.2%}")
     cap_of = lambda a: att_cap if is_att([a])[0] else ben_cap
     prob = {a: min(1.0, 1.15 * cap_of(a) / n) for a, n in cnt.items()}
@@ -346,6 +333,10 @@ MASK_USED = [c for c in FLAG_MASK if c in common]
 sess_cols_in_X = [c for c in NUM_COLS if c.startswith('sess_')]
 print(f"\nCột số chung: {len(NUM_COLS)} (bao gồm {len(sess_cols_in_X)} session features)")
 
+# ===== LOG #2: Xác nhận Session Features =====
+print(f"   Session features = {len(sess_cols_in_X)} (CICIDS có Session)")
+# =============================================
+
 
 def svc_str(df): return np.floor(df['L7_PROTO'].astype(float)).astype(int).astype(str).values
 def proto_str(df): return df['PROTOCOL'].astype(float).astype(int).astype(str).values
@@ -372,6 +363,20 @@ HEAVY = [c for c in _Xb.columns if _Xb[c].min() >= 0 and _Xb[c].max() > 1e3]
 PROTOS = sorted(set(proto_str(fit_df_ref)))
 TOP_SVC = list(pd.Series(svc_str(fit_df_ref)).value_counts().index[:TOP_SERVICES])
 
+# ===== LOG #1: Thông tin đặc trưng chi tiết =====
+print(f"\n[FEATURE INFO — IDS]")
+print(f"   NUM_COLS        = {len(NUM_COLS)}")
+print(f"   MASK_USED       = {len(MASK_USED)} → {MASK_USED}")
+print(f"   |PROTOS|        = {len(PROTOS)}")
+print(f"   PROTOS (5 đầu)  = {PROTOS[:5]}")
+print(f"   PROTOS (5 cuối) = {PROTOS[-5:]}")
+print(f"   |TOP_SVC|       = {len(TOP_SVC)}")
+print(f"   TOP_SVC (5 đầu) = {TOP_SVC[:5]}")
+print(f"   HEAVY features  = {len(HEAVY)}")
+_Xb_check = base_numeric(fit_df_ref)
+print(f"   base_numeric    = {_Xb_check.shape[1]} cột")
+# ================================================
+
 
 def encode_cats(df):
     sv, pr, out = svc_str(df), proto_str(df), {}
@@ -391,6 +396,7 @@ def build_matrix(df):
 
 X_ids_full, X_test_full = build_matrix(ids), build_matrix(te)
 feat_names = list(X_ids_full.columns)
+print(f"   feat_names ban đầu = {len(feat_names)} (sau encode_cats)")
 scaler = StandardScaler().fit(X_ids_full.iloc[idx_fit].astype(float))
 
 def scale(df):
@@ -419,7 +425,7 @@ yb = y_val[idx_b]
 
 
 # ==========================================
-# ADVERSARIAL (với PROTECTED session)
+# ADVERSARIAL
 # ==========================================
 GROUP_RULES = [
     ('ttl', r'TTL'), ('tcp_win', r'TCP_WIN'), ('retrans', r'RETRANSMITTED'), ('iat', r'IAT'),
@@ -460,7 +466,6 @@ def adversarial_group_filter(Xf, Xv, Xt, names, yf, yv):
     for _ in range(MAX_GROUP_DROP):
         if auc < ADV_TARGET or len(cur) <= MIN_FEATURES: break
         gs = pd.Series(imp).groupby(groups[cur]).sum().sort_values(ascending=False)
-        # ★ FIX 1: PROTECTED session không bị drop
         cand = [g for g in gs.index if g not in PROTECTED_GROUPS]
         if not cand: break
         g = cand[0]; cur = cur[groups[cur] != g]
@@ -470,6 +475,20 @@ def adversarial_group_filter(Xf, Xv, Xt, names, yf, yv):
     ok = [h for h in hist if h['val_AUC'] >= base_val - ADV_VAL_TOL] or hist[:1]
     best = min(ok, key=lambda h: h['adv_AUC'])
     print(f"   ✅ Chọn: {best['n_feat']} feat, adv_AUC={best['adv_AUC']:.3f}")
+
+    # ===== LOG #4: Chi tiết drop theo nhóm =====
+    initial_groups = pd.Series([group_of(n) for n in names]).value_counts()
+    final_cols = best['cols']
+    final_groups = pd.Series([group_of(names[i]) for i in final_cols]).value_counts()
+    print(f"\n[ADVERSARIAL DROP CHI TIẾT — IDS]")
+    for g in initial_groups.index:
+        n_before = int(initial_groups[g])
+        n_after = int(final_groups.get(g, 0))
+        marker = "⛔" if n_after == 0 else "✓ "
+        tag = " (PROTECTED)" if g in PROTECTED_GROUPS else ""
+        print(f"   {marker} {g:<15} {n_before:3d} → {n_after:3d}{tag}")
+    # ===========================================
+
     return [int(i) for i in best['cols']], float(best['adv_AUC'])
 
 
@@ -482,11 +501,33 @@ if USE_ADVERSARIAL:
     print(f"   Session features giữ lại: {len(sess_kept)}/{len(sess_cols_in_X)}")
 else:
     adv_auc_fit_dev, _ = adv_auc(X_fit_s, X_test_s[idx_cd])
+    sess_kept = sess_cols_in_X
 
 D = X_fit_s.shape[1]
 print(f"Số đặc trưng: {D} | adv_AUC = {adv_auc_fit_dev:.4f}")
 
-# ★ FIX 4: Adaptive AE bottlenecks
+# ===== LOG #3: Phân rã D chi tiết =====
+n_F0 = len(NUM_COLS) - len(sess_cols_in_X)
+n_S  = len(sess_cols_in_X)
+n_R  = 4
+n_B  = 6 * len(MASK_USED)
+n_P  = len(PROTOS) + 1
+n_L  = len(TOP_SVC) + 1
+n_total = n_F0 + n_S + n_R + n_B + n_P + n_L
+n_adv = n_total - D
+print(f"\n[PHÂN RÃ ĐẶC TRƯNG — IDS]")
+print(f"   |F0|  = {n_F0:3d}  (NUM_COLS - session)")
+print(f"   |S|   = {n_S:3d}  (Session Features)")
+print(f"   |R|   = {n_R:3d}  (bytes_ratio, pkts_ratio, avg_in, avg_out)")
+print(f"   |B|   = {n_B:3d}  ({len(MASK_USED)} mask × 6 bit)")
+print(f"   |P|   = {n_P:3d}  (one-hot PROTOCOL: {len(PROTOS)} + 1 other)")
+print(f"   |L|   = {n_L:3d}  (one-hot L7: min(25,|Λ|) + 1 other)")
+print(f"   Tổng  = {n_total:3d}")
+print(f"   D_adv = {n_adv:3d}  (bị loại bởi Adversarial)")
+print(f"   D     = {D:3d}  ✓")
+# ======================================
+
+# Adaptive AE bottlenecks
 if D < 30:
     AE_BOTTLENECKS = [4, 8, 12]
     print(f"   AE_BOTTLENECKS adaptive (D<30): {AE_BOTTLENECKS}")
@@ -502,6 +543,15 @@ if adv_auc_fit_dev > ADV_SHIFT_THRESHOLD:
 else:
     PRIMARY = 'Cây'; FINAL_SYSTEM = 'confirm'
     print(f"✅ IN-DOMAIN -> PRIMARY='Cây', FINAL_SYSTEM='confirm'")
+
+# ===== LOG #5: Chế độ vận hành =====
+print(f"\n[CHẾ ĐỘ VẬN HÀNH — IDS]")
+print(f"   adv_AUC             = {adv_auc_fit_dev:.4f}")
+print(f"   ADV_SHIFT_THRESHOLD = {ADV_SHIFT_THRESHOLD}")
+print(f"   Chế độ              = {'SHIFT' if adv_auc_fit_dev > ADV_SHIFT_THRESHOLD else 'IN-DOMAIN'}")
+print(f"   PRIMARY             = {PRIMARY}")
+print(f"   FINAL_SYSTEM        = {FINAL_SYSTEM}")
+# ======================================
 
 sc_val, sc_test = {}, {}
 
@@ -881,6 +931,19 @@ for tag, ix in EV.items():
     print(f"\n[{tag}] PHÂN MỨC:")
     print(tier_table(tier_test[ix], y_test[ix], cat_test_names[ix], pred_cat_test[ix]).to_string(index=False))
 
+    # ===== LOG #6: Tách 3 metric Mức 1 =====
+    t1_mask = tier_test[ix] == 1
+    n_t1 = int(t1_mask.sum())
+    if n_t1 > 0:
+        t1_attack = int((y_test[ix][t1_mask] == 1).sum())
+        t1_normal = int((y_test[ix][t1_mask] == 0).sum())
+        n_total_normal = int((y_test[ix] == 0).sum())
+        print(f"   [MỨC 1 — METRICS]")
+        print(f"      Precision Mức 1     = {t1_attack/n_t1:.4f}  ({t1_attack}/{n_t1})")
+        print(f"      FPR toàn cục Mức 1  = {t1_normal/n_total_normal:.4f}  ({t1_normal}/{n_total_normal})")
+        print(f"      FPR nội bộ Mức 1    = {t1_normal/n_t1:.4f}  ({t1_normal}/{n_t1})")
+    # ======================================
+
 
 # TẦNG 5 + AUTO-DISABLE
 chunk_cd = chunk_ids(fam_test[idx_cd], t_test[idx_cd])
@@ -908,6 +971,7 @@ if USE_FEEDBACK:
     ALERT_TIERS_FB = (1, 2, 3)
     n_cand = int(np.isin(tier_test[idx_pool], ALERT_TIERS_FB).sum())
     print(f"POOL={len(idx_pool)} (alert={n_cand}) | EVAL={len(idx_eval)} | FINAL={len(idx_fin)}")
+    print(f"POOL benign: {(y_test[idx_pool] == 0).sum():,} | POOL attack: {(y_test[idx_pool] == 1).sum():,}")
 
     att_v = (y_val == 1)
     X_base = np.vstack([X_fit_s, X_val_s[att_v]]) if REFIT_ON_ALL_FAMILIES else X_fit_s
@@ -972,6 +1036,8 @@ if USE_FEEDBACK:
     idx_fb = select_feedback(FEEDBACK_STRATEGY_FINAL, FEEDBACK_K_FINAL, idx_pool, SEED + FEEDBACK_K_FINAL)
     if len(idx_fb) > 0:
         print(f"\n(b) TÍCH HỢP: K={len(idx_fb)}")
+        n_norm_fb = int((y_test[idx_fb] == 0).sum())
+        print(f"    normal={n_norm_fb}, attack={len(idx_fb)-n_norm_fb}")
 
         c_fb = np.array([cat_id[c] for c in cat_test_names[idx_fb]])
         fb_src_svc = np.char.add("IDS|", svc_test[idx_fb].astype(str))
@@ -999,6 +1065,8 @@ if USE_FEEDBACK:
             if USE_POOL_THRESHOLD:
                 pool_benign_scores = fused_test[idx_pool][y_test[idx_pool] == 0]
                 tau_G = float(np.quantile(pool_benign_scores, 1.0 - POOL_BENIGN_ALPHA))
+                print(f"    [POOL-cal] tau={tau_G:.4f}, target_FPR={POOL_BENIGN_ALPHA:.1%}, "
+                      f"n_pool_benign={len(pool_benign_scores)}")
             else:
                 tau_G = float(np.quantile(fused_val[NB], 1.0 - FINAL_ALPHA))
             pred_fb_all = (fused_test > tau_G).astype(int)
@@ -1009,7 +1077,7 @@ if USE_FEEDBACK:
         tier_fb_test = assign_tiers(pv_test_G, pred_fb_all.astype(bool), cfg_G, svc_test, proto_test)
         pred_cat_fb_test = category_of(pack_C, X_test_s)
 
-        # AUTO-DISABLE
+        # ===== LOG #7: Auto-disable decision =====
         if T5_AUTO_DISABLE:
             idx_tune = np.setdiff1d(idx_pool, idx_fb)
             if len(idx_tune) >= T5_MIN_TUNE_SAMPLES:
@@ -1022,15 +1090,22 @@ if USE_FEEDBACK:
                     delta_tune = f1_t5_tune - f1_base_tune
                     T5_DECISION_INFO = {'f1_base': f1_base_tune, 'f1_t5': f1_t5_tune,
                                         'delta': delta_tune, 'n_tune': len(idx_tune)}
+                    print(f"\n[T5 AUTO-DISABLE DECISION — IDS]")
+                    print(f"   n_tune              = {len(idx_tune):,}")
+                    print(f"   F1 base (tuning)    = {f1_base_tune:.4f}")
+                    print(f"   F1 T5   (tuning)    = {f1_t5_tune:.4f}")
+                    print(f"   Δ_tune              = {delta_tune:+.4f}")
+                    print(f"   T5_DISABLE_MARGIN   = -{T5_DISABLE_MARGIN}")
                     if delta_tune < -T5_DISABLE_MARGIN:
                         T5_ENABLED = False
                         pred_fb_all = pred_final_all.copy()
                         tier_fb_test = tier_test.copy()
                         pred_cat_fb_test = pred_cat_test.copy()
                         score_fb_test = st_final.copy()
-                        print(f"\n⚠ T5 AUTO-DISABLED (Δ_tune={delta_tune:+.4f})")
+                        print(f"   Quyết định          = AUTO-DISABLED")
                     else:
-                        print(f"\n✅ T5 ENABLED (Δ_tune={delta_tune:+.4f})")
+                        print(f"   Quyết định          = T5 ENABLED")
+        # ==========================================
 
         def eval_block(name, pred, score):
             p = np.asarray(pred).astype(int)[idx_eval]
@@ -1072,3 +1147,30 @@ np.savez('final_hidden_self_ids_session_v3.npz',
 print(f"\n🔒 Lưu: final_hidden_self_ids_session_v3.npz")
 print(f"[SUMMARY] D={D} | session_kept={len(sess_kept)}/{len(sess_cols_in_X)} | T5={T5_ENABLED}")
 print(f"[SUMMARY] Δ_tune={T5_DECISION_INFO.get('delta', 'N/A')}")
+
+# ===== LOG #7b: Báo cáo tổng hợp cuối file =====
+print(f"\n{'='*70}")
+print(f"[BÁO CÁO TỔNG HỢP — NF-CICIDS2018-v3]")
+print(f"{'='*70}")
+print(f"  Dòng gốc           : {N_GOC:,}")
+print(f"  Attack rate gốc    : {ATTACK_RATE_GOC:.2%}")
+print(f"  Dòng sau lấy mẫu   : {len(raw):,}")
+print(f"  Attack rate sau mẫu: {is_att(raw['Attack']).mean():.2%}")
+print(f"  FIT/VAL/DEV/FINAL  : {len(fit_df):,} / {len(val_df):,} / {len(dev_df):,} / {len(fin_df):,}")
+print(f"  NUM_COLS           : {len(NUM_COLS)}")
+print(f"  Session features   : {len(sess_cols_in_X)}")
+print(f"  Session giữ lại     : {len(sess_kept)}/{len(sess_cols_in_X)}")
+print(f"  |PROTOS| / |TOP_SVC|: {len(PROTOS)} / {len(TOP_SVC)}")
+print(f"  D cuối cùng        : {D}")
+print(f"  adv_AUC            : {adv_auc_fit_dev:.4f}")
+print(f"  Chế độ             : {'SHIFT' if adv_auc_fit_dev > ADV_SHIFT_THRESHOLD else 'IN-DOMAIN'}")
+print(f"  PRIMARY / FINAL    : {PRIMARY} / {FINAL_SYSTEM}")
+print(f"  CONF_AVAIL         : {CONF_AVAIL}")
+print(f"  FINAL_ALPHA        : {FINAL_ALPHA}")
+print(f"  FEEDBACK_K_FINAL   : {FEEDBACK_K_FINAL}")
+print(f"  POOL_BENIGN_ALPHA  : {POOL_BENIGN_ALPHA}")
+print(f"  FEEDBACK_STRATEGIES: {FEEDBACK_STRATEGIES}")
+print(f"  T5 enabled         : {T5_ENABLED}")
+print(f"  Δ_tune             : {T5_DECISION_INFO.get('delta', 'N/A')}")
+print(f"{'='*70}")
+# ===============================================
